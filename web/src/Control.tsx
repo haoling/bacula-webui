@@ -84,7 +84,7 @@ export function Control() {
           <div key={p.jobid} className="space-y-1">
             <div className="flex flex-wrap items-baseline gap-2 text-sm">
               <span className="font-bold">{p.name}</span>
-              <span>Job {p.jobid} / {p.level} / {p.status}</span>
+              <span>Job {p.jobid} / {p.level ? `${p.level} / ` : ""}{p.status}</span>
               <span className="ml-auto">
                 {formatBytes(p.bytes)}{p.expectedBytes ? ` / 約 ${formatBytes(p.expectedBytes)}` : ""}・{p.files.toLocaleString()} ファイル
               </span>
@@ -104,7 +104,7 @@ export function Control() {
             {waitingGroups.map((g) => (
               <li key={g.key} className="flex flex-wrap items-baseline gap-2">
                 <span className="font-bold">{g.name}</span>
-                <span>{g.level} / {g.status}</span>
+                <span>{g.level ? `${g.level} / ` : ""}{g.status}</span>
                 <span className="ml-auto">{g.ids.length} 件 (Job {g.ids.length > 3 ? `${g.ids.slice(0, 3).join(", ")} ほか` : g.ids.join(", ")})</span>
               </li>
             ))}
