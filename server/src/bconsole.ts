@@ -11,13 +11,14 @@ const NAME = /^[A-Za-z0-9._-]+$/;
 export const isSafeName = (s: unknown): s is string => typeof s === "string" && NAME.test(s);
 
 // シェルは経由せず (execFile 相当)、コマンドは stdin で渡す。最後に quit を付けて終了させる。
-export function bconsole(commands: string[]): Promise<string> {
+// テープのロードやアンロードのように分単位でかかる操作は、timeoutMs を延ばして呼ぶ。
+export function bconsole(commands: string[], timeoutMs = TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
     if (commands.some((c) => /[\r\n]/.test(c))) return reject(new Error("invalid command"));
     const p = spawn("bconsole", ["-n", "-c", CONFIG], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     let err = "";
-    const timer = setTimeout(() => { p.kill(); reject(new Error("bconsole timeout")); }, TIMEOUT_MS);
+    const timer = setTimeout(() => { p.kill(); reject(new Error("bconsole timeout")); }, timeoutMs);
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
     p.on("error", (e) => { clearTimeout(timer); reject(e); });

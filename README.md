@@ -10,7 +10,7 @@ Bacula を管理するための、自分用 Web UI。TypeScript 一本（Hono + 
 | 2 | ジョブ実行、進捗バー、スケジュールの表示と有効/無効化 | 実装済み (「実行・スケジュール」タブ) |
 | 3 | バックアップ済みファイルのツリー表示（最新版優先、バージョン履歴） | 予定 |
 | 4 | Volume 使用状況の横帯表示 | 実装済み (`/api/volumes`、Volume タブ) |
-| 5 | テープライブラリの管理（バーコード再スキャン、移動、mount/unmount、Bacula がドライブを掴んでいるかの表示） | 実装済み (「テープライブラリ」タブ。実機では未確認) |
+| 5 | テープライブラリの管理（バーコード再スキャン、mount/unmount、スロットへ戻す、Bacula がドライブを掴んでいるかの表示） | 実装済み (「テープライブラリ」タブ) |
 
 ## 構成
 
@@ -57,6 +57,7 @@ Dockerfile 1 イメージ (server + ビルド済み web)
 |---|---|
 | `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` `DB_PASSWORD` | カタログ DB（読み取り専用ロール）。`DB_PORT` の既定は 5432、`DB_NAME` の既定は `bacula` |
 | `BCONSOLE_CONFIG` | bconsole の設定ファイルのパス（既定 `/etc/bacula/bconsole.conf`）。Director への接続情報とパスワードを含むので Secret としてマウントする |
+| `BACULARIS_API_URL` `BACULARIS_API_USER` `BACULARIS_API_PASSWORD` `BACULARIS_CHANGER` | テープのスロット間移動に使う Bacularis API（任意）。URL は `/api/v3` を付けない。`BACULARIS_CHANGER` は Bacularis 側の autochanger 名で、Director の Storage の `DeviceName` と一致するときだけ使う。1 つでも無ければ移動の機能を出さない |
 | `PORT` | 待ち受けポート（既定 8080） |
 
 ## 開発
