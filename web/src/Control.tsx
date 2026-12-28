@@ -46,12 +46,14 @@ export function Control() {
   const isWaiting = (p: Progress) => p.status.startsWith("is waiting");
   const runningJobs = (progress.data ?? []).filter((p) => !isWaiting(p));
   const waitingJobs = (progress.data ?? []).filter(isWaiting);
+  const waitingBytes = waitingJobs.reduce((n, p) => n + (p.expectedBytes ?? 0), 0);
   const waitingGroups = [...waitingJobs.reduce((m, p) => {
     const key = `${p.name}|${p.level}|${p.status}`;
-    const g = m.get(key) ?? { key, name: p.name, level: p.level, status: p.status, ids: [] as number[] };
+    const g = m.get(key) ?? { key, name: p.name, level: p.level, status: p.status, ids: [] as number[], bytes: 0 };
     g.ids.push(p.jobid);
+    g.bytes += p.expectedBytes ?? 0;
     return m.set(key, g);
-  }, new Map<string, { key: string; name: string; level: string; status: string; ids: number[] }>()).values()];
+  }, new Map<string, { key: string; name: string; level: string; status: string; ids: number[]; bytes: number }>()).values()];
   const defined = useQuery({ queryKey: ["defined"], queryFn: () => getJson<DefinedJob[]>("/api/director/jobs"), refetchInterval: 15000 });
   const schedule = useQuery({ queryKey: ["schedule"], queryFn: () => getJson<Scheduled[]>("/api/schedule"), refetchInterval: 60000 });
 
@@ -99,13 +101,13 @@ export function Control() {
       </Card>
 
       {waitingGroups.length > 0 && (
-        <Card title={`待機中のジョブ (${waitingJobs.length} 件)`}>
+        <Card title={`待機中のジョブ (${waitingJobs.length} 件${waitingBytes > 0 ? `・合計 約 ${formatBytes(waitingBytes)}` : ""})`}>
           <ul className="space-y-1 text-sm">
             {waitingGroups.map((g) => (
               <li key={g.key} className="flex flex-wrap items-baseline gap-2">
                 <span className="font-bold">{g.name}</span>
                 <span>{g.level ? `${g.level} / ` : ""}{g.status}</span>
-                <span className="ml-auto">{g.ids.length} 件 (Job {g.ids.length > 3 ? `${g.ids.slice(0, 3).join(", ")} ほか` : g.ids.join(", ")})</span>
+                <span className="ml-auto">{g.bytes > 0 ? `約 ${formatBytes(g.bytes)}・` : ""}{g.ids.length} 件 (Job {g.ids.length > 3 ? `${g.ids.slice(0, 3).join(", ")} ほか` : g.ids.join(", ")})</span>
               </li>
             ))}
           </ul>

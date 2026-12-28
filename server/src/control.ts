@@ -109,21 +109,43 @@ export function parseStorageProgress(out: string): Map<number, { files: number; 
   return res;
 }
 
-// コピーの書き込み側ジョブ (Type B) の元になったジョブの JobBytes。
-// PriorJobId はコピー完了時にしか入らない可能性があるので、実行中は制御ジョブ (Type c) のログ
-// "Copying using JobId=N" から引く。制御ジョブは書き込み側ジョブの直前の JobId で作られる。
-// コピーではない通常のバックアップなら該当せず null を返す。
-async function copySourceBytes(jobid: number): Promise<number | null> {
+// コピーの書き込み側ジョブ (Type B) ごとの、コピー元ジョブの JobBytes (一括で引く)。
+// 制御ジョブ (Type c) のログ "Copying using JobId=N" がコピー元で、書き込み側は制御ジョブの次の JobId。
+// 最初の制御ジョブ (他の制御ジョブを起こす親) だけは書き込み側が最後に作られるため、
+// 対応が取れずに残った制御ジョブと書き込み側が 1 組だけなら、それを組にする。
+// PriorJobId はコピー完了時にしか入らない可能性があるが、入っていれば先に使う。
+async function copySourceBytes(meta: Map<number, { type: string }>): Promise<Map<number, number>> {
+  const result = new Map<number, number>();
+  const controls = [...meta].filter(([, v]) => v.type === "c").map(([id]) => id);
+  const writers = [...meta].filter(([, v]) => v.type === "B").map(([id]) => id);
+  if (controls.length === 0 && writers.length === 0) return result;
+  const pairs = new Map<number, number>(); // writer → control
+  for (const c of controls) if (meta.get(c + 1)?.type === "B") pairs.set(c + 1, c);
+  const lonelyControls = controls.filter((c) => meta.get(c + 1)?.type !== "B");
+  const lonelyWriters = writers.filter((w) => !pairs.has(w));
+  if (lonelyControls.length === 1 && lonelyWriters.length === 1) pairs.set(lonelyWriters[0], lonelyControls[0]);
+
   const prior = await pool.query(
-    `SELECT p.jobbytes FROM job j JOIN job p ON p.jobid = j.priorjobid WHERE j.jobid = $1 AND p.jobbytes > 0`, [jobid]);
-  if (prior.rows[0]) return Number(prior.rows[0].jobbytes);
-  const log = await pool.query(
-    `SELECT l.logtext FROM job c JOIN log l ON l.jobid = c.jobid
-      WHERE c.jobid = $1 AND c.type = 'c' AND l.logtext LIKE '%Copying using JobId=%' LIMIT 1`, [jobid - 1]);
-  const m = /Copying using JobId=(\d+)/.exec(log.rows[0]?.logtext ?? "");
-  if (!m) return null;
-  const src = await pool.query(`SELECT jobbytes FROM job WHERE jobid = $1 AND jobbytes > 0`, [Number(m[1])]);
-  return src.rows[0] ? Number(src.rows[0].jobbytes) : null;
+    `SELECT j.jobid, p.jobbytes FROM job j JOIN job p ON p.jobid = j.priorjobid WHERE j.jobid = ANY($1::int[]) AND p.jobbytes > 0`, [writers]);
+  for (const r of prior.rows) result.set(Number(r.jobid), Number(r.jobbytes));
+
+  const ctrlIds = [...new Set(pairs.values())];
+  if (ctrlIds.length === 0) return result;
+  const logs = await pool.query(
+    `SELECT jobid, logtext FROM log WHERE jobid = ANY($1::int[]) AND logtext LIKE '%Copying using JobId=%'`, [ctrlIds]);
+  const srcOf = new Map<number, number>(); // control → source jobid
+  for (const r of logs.rows) {
+    const m = /Copying using JobId=(\d+)/.exec(r.logtext as string);
+    if (m) srcOf.set(Number(r.jobid), Number(m[1]));
+  }
+  const src = await pool.query(
+    `SELECT jobid, jobbytes FROM job WHERE jobid = ANY($1::int[]) AND jobbytes > 0`, [[...new Set(srcOf.values())]]);
+  const bytesOf = new Map<number, number>(src.rows.map((r) => [Number(r.jobid), Number(r.jobbytes)]));
+  for (const [w, c] of pairs) {
+    const b = bytesOf.get(srcOf.get(c) ?? -1);
+    if (b !== undefined && !result.has(w)) result.set(w, b);
+  }
+  return result;
 }
 
 // 全 Storage の実進捗。Storage に繋がらなくても他は返す (Director の値で表示を続ける)。
@@ -163,6 +185,7 @@ control.get("/api/progress", async (c) => {
       const { rows: jr } = await pool.query(`SELECT jobid, type, level FROM job WHERE jobid = ANY($1::int[])`, [ids]);
       for (const r of jr) meta.set(Number(r.jobid), { type: r.type as string, level: r.level as string });
     }
+    const copySrc = await copySourceBytes(meta);
     // 同名・同レベルのジョブが大量に並ぶことがあるので、直近サイズの問い合わせは組ごとに 1 回だけ
     const prevCache = new Map<string, Promise<number | null>>();
     for (const m of rows) {
@@ -183,10 +206,8 @@ control.get("/api/progress", async (c) => {
           [name, levelCode],
         ).then((r) => (r.rows[0] ? Number(r.rows[0].jobbytes) : null)));
       }
-      // コピーの書き込み側ジョブは PriorJobId が元ジョブを指すので、その JobBytes を分母にする
-      let expected: number | null = null;
-      if (live) expected = await copySourceBytes(jobid);
-      expected ??= await prevCache.get(key)!;
+      // コピーの書き込み側ジョブはコピー元ジョブの JobBytes を分母にする。それ以外は前回成功分からの推定
+      const expected = copySrc.get(jobid) ?? (await prevCache.get(key)!);
       running.push({
         jobid, name, level, files, bytes,
         status: m[7].trim(), expectedBytes: expected,
