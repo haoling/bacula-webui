@@ -42,6 +42,16 @@ export function Control() {
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const progress = useQuery({ queryKey: ["progress"], queryFn: () => getJson<Progress[]>("/api/progress"), refetchInterval: 5000 });
+  // "is waiting ..." (待機) は動いていないので別枠。同じジョブ・レベル・理由はまとめて件数にする
+  const isWaiting = (p: Progress) => p.status.startsWith("is waiting");
+  const runningJobs = (progress.data ?? []).filter((p) => !isWaiting(p));
+  const waitingJobs = (progress.data ?? []).filter(isWaiting);
+  const waitingGroups = [...waitingJobs.reduce((m, p) => {
+    const key = `${p.name}|${p.level}|${p.status}`;
+    const g = m.get(key) ?? { key, name: p.name, level: p.level, status: p.status, ids: [] as number[] };
+    g.ids.push(p.jobid);
+    return m.set(key, g);
+  }, new Map<string, { key: string; name: string; level: string; status: string; ids: number[] }>()).values()];
   const defined = useQuery({ queryKey: ["defined"], queryFn: () => getJson<DefinedJob[]>("/api/director/jobs"), refetchInterval: 15000 });
   const schedule = useQuery({ queryKey: ["schedule"], queryFn: () => getJson<Scheduled[]>("/api/schedule"), refetchInterval: 60000 });
 
@@ -69,12 +79,12 @@ export function Control() {
       {(progress.isError || defined.isError || schedule.isError) && <ErrorAlert>Director から情報を取得できませんでした</ErrorAlert>}
 
       <Card title="実行中のジョブ">
-        {progress.data?.length === 0 && <p className="text-sm">実行中のジョブはありません</p>}
-        {progress.data?.map((p) => (
+        {runningJobs.length === 0 && <p className="text-sm">実行中のジョブはありません</p>}
+        {runningJobs.map((p) => (
           <div key={p.jobid} className="space-y-1">
             <div className="flex flex-wrap items-baseline gap-2 text-sm">
               <span className="font-bold">{p.name}</span>
-              <span>Job {p.jobid} / {p.level} / {p.status}</span>
+              <span>Job {p.jobid} / {p.level ? `${p.level} / ` : ""}{p.status}</span>
               <span className="ml-auto">
                 {formatBytes(p.bytes)}{p.expectedBytes ? ` / 約 ${formatBytes(p.expectedBytes)}` : ""}・{p.files.toLocaleString()} ファイル
               </span>
@@ -87,6 +97,20 @@ export function Control() {
           </div>
         ))}
       </Card>
+
+      {waitingGroups.length > 0 && (
+        <Card title={`待機中のジョブ (${waitingJobs.length} 件)`}>
+          <ul className="space-y-1 text-sm">
+            {waitingGroups.map((g) => (
+              <li key={g.key} className="flex flex-wrap items-baseline gap-2">
+                <span className="font-bold">{g.name}</span>
+                <span>{g.level ? `${g.level} / ` : ""}{g.status}</span>
+                <span className="ml-auto">{g.ids.length} 件 (Job {g.ids.length > 3 ? `${g.ids.slice(0, 3).join(", ")} ほか` : g.ids.join(", ")})</span>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       {preview && (() => {
         const j = defined.data?.find((d) => d.name === preview);

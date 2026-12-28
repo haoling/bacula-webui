@@ -147,28 +147,40 @@ async function storageProgress(): Promise<Map<number, { files: number; bytes: nu
   return all;
 }
 
+const LINE = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d,]+)\s+([\d.,]+(?:\s?[KMGTP])?)\s+(\S+)\s+(.*)$/;
+const LEVEL_NAME: Record<string, string> = { F: "Full", I: "Incr", D: "Diff", B: "Base" };
 const LEVEL_CODE: Record<string, string> = { Full: "F", Incr: "I", Diff: "D", Base: "B" };
 control.get("/api/progress", async (c) => {
   try {
     const [out, sd] = await Promise.all([bconsole(["status director"]), storageProgress()]);
     const running = [];
+    // `status director` の Level 欄は、待機中のジョブでは実際のレベルと違うことがある (差分が Full と出る)。
+    // コピーの制御ジョブ (Type c) にはレベルの概念が無い。どちらもカタログの値を使う。
+    const rows = runningSection(out).map((l) => LINE.exec(l));
+    const ids = rows.filter((r): r is RegExpExecArray => !!r).map((r) => Number(r[1]));
+    const meta = new Map<number, { type: string; level: string }>();
+    if (ids.length > 0) {
+      const { rows: jr } = await pool.query(`SELECT jobid, type, level FROM job WHERE jobid = ANY($1::int[])`, [ids]);
+      for (const r of jr) meta.set(Number(r.jobid), { type: r.type as string, level: r.level as string });
+    }
     // 同名・同レベルのジョブが大量に並ぶことがあるので、直近サイズの問い合わせは組ごとに 1 回だけ
     const prevCache = new Map<string, Promise<number | null>>();
-    for (const line of runningSection(out)) {
-      const m = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d,]+)\s+([\d.,]+(?:\s?[KMGTP])?)\s+(\S+)\s+(.*)$/.exec(line);
+    for (const m of rows) {
       if (!m) continue;
       const name = m[6].replace(/\.\d{4}-\d{2}-\d{2}_.*$/, "");
       const jobid = Number(m[1]);
       const live = sd.get(jobid);
       const bytes = live ? live.bytes : parseBytes(m[5]);
       const files = live ? live.files : Number(m[4].replace(/,/g, ""));
-      const level = LEVEL_CODE[m[3]] ?? m[3];
-      const key = `${name}\0${level}`;
+      const cat = meta.get(Number(m[1]));
+      const levelCode = cat?.level ?? LEVEL_CODE[m[3]] ?? m[3];
+      const level = cat?.type === "c" ? "" : (LEVEL_NAME[levelCode] ?? m[3]);
+      const key = `${name}\0${levelCode}`;
       if (!prevCache.has(key)) {
         prevCache.set(key, pool.query(
           `SELECT jobbytes FROM job WHERE name = $1 AND level = $2 AND jobstatus IN ('T','W') AND jobbytes > 0
             ORDER BY jobid DESC LIMIT 1`,
-          [name, level],
+          [name, levelCode],
         ).then((r) => (r.rows[0] ? Number(r.rows[0].jobbytes) : null)));
       }
       // コピーの書き込み側ジョブは PriorJobId が元ジョブを指すので、その JobBytes を分母にする
@@ -176,7 +188,7 @@ control.get("/api/progress", async (c) => {
       if (live) expected = await copySourceBytes(jobid);
       expected ??= await prevCache.get(key)!;
       running.push({
-        jobid, name, level: m[3], files, bytes,
+        jobid, name, level, files, bytes,
         status: m[7].trim(), expectedBytes: expected,
         percent: expected ? Math.min(99, Math.round((bytes / expected) * 100)) : null,
       });
