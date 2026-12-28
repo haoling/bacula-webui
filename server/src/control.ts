@@ -130,7 +130,15 @@ async function copySourceBytes(jobid: number): Promise<number | null> {
 async function storageProgress(): Promise<Map<number, { files: number; bytes: number }>> {
   const all = new Map<number, { files: number; bytes: number }>();
   try {
-    const names = (await bconsole([".storage"])).split(/\r?\n/).map((l) => l.trim()).filter((l) => isSafeName(l) && !l.startsWith(".") && l !== "quit");
+    // `show storages` の "Storage: name=bk1 address=... SDport=9203 ..." から、同じ SD は 1 回だけ問い合わせる
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const l of (await bconsole(["show storages"])).split(/\r?\n/)) {
+      const m = /^Storage: name=(\S+) address=(\S+) SDport=(\d+)/.exec(l);
+      if (!m || !isSafeName(m[1]) || seen.has(`${m[2]}:${m[3]}`)) continue;
+      seen.add(`${m[2]}:${m[3]}`);
+      names.push(m[1]);
+    }
     const outs = await Promise.all(names.map((n) => bconsole([`status storage=${n}`]).catch(() => "")));
     for (const o of outs) for (const [k, v] of parseStorageProgress(o)) all.set(k, v);
   } catch (e) {
