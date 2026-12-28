@@ -81,24 +81,37 @@ function parseBytes(s: string): number {
 // 直近に成功した回のサイズを分母にした「推定」の割合を付ける (Bacula は総量を事前に知らない)。
 //    JobId  Type Level     Files     Bytes  Name              Status
 //      12  Back Full        123    1.2 G  JobName.2026-11-13_12.00.00_05 is running
+// Running Jobs 節の行を返す。見出し直下の "=====" の罫線 (末尾が "====\n") でも切れないよう、
+// 節の終わりは "====" だけの行で判定する。
+export function runningSection(out: string): string[] {
+  const lines = out.split(/\r?\n/);
+  const start = lines.findIndex((l) => l.startsWith("Running Jobs:"));
+  if (start < 0) return [];
+  const end = lines.findIndex((l, i) => i > start && l.trim() === "====");
+  return lines.slice(start + 1, end < 0 ? undefined : end);
+}
 const LEVEL_CODE: Record<string, string> = { Full: "F", Incr: "I", Diff: "D", Base: "B" };
 control.get("/api/progress", async (c) => {
   try {
     const out = await bconsole(["status director"]);
-    const section = out.split("Running Jobs:")[1]?.split("====\n")[0] ?? "";
     const running = [];
-    for (const line of section.split("\n")) {
+    // 同名・同レベルのジョブが大量に並ぶことがあるので、直近サイズの問い合わせは組ごとに 1 回だけ
+    const prevCache = new Map<string, Promise<number | null>>();
+    for (const line of runningSection(out)) {
       const m = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d,]+)\s+([\d.,]+(?:\s?[KMGTP])?)\s+(\S+)\s+(.*)$/.exec(line);
       if (!m) continue;
       const name = m[6].replace(/\.\d{4}-\d{2}-\d{2}_.*$/, "");
       const bytes = parseBytes(m[5]);
       const level = LEVEL_CODE[m[3]] ?? m[3];
-      const prev = await pool.query(
-        `SELECT jobbytes FROM job WHERE name = $1 AND level = $2 AND jobstatus IN ('T','W') AND jobbytes > 0
-          ORDER BY jobid DESC LIMIT 1`,
-        [name, level],
-      );
-      const expected = prev.rows[0] ? Number(prev.rows[0].jobbytes) : null;
+      const key = `${name}\0${level}`;
+      if (!prevCache.has(key)) {
+        prevCache.set(key, pool.query(
+          `SELECT jobbytes FROM job WHERE name = $1 AND level = $2 AND jobstatus IN ('T','W') AND jobbytes > 0
+            ORDER BY jobid DESC LIMIT 1`,
+          [name, level],
+        ).then((r) => (r.rows[0] ? Number(r.rows[0].jobbytes) : null)));
+      }
+      const expected = await prevCache.get(key)!;
       running.push({
         jobid: Number(m[1]), name, level: m[3], files: Number(m[4].replace(/,/g, "")), bytes,
         status: m[7].trim(), expectedBytes: expected,
