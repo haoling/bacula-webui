@@ -117,11 +117,14 @@ control.get("/api/progress", async (c) => {
 control.post("/api/jobs/run", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const { job, level } = body as { job?: unknown; level?: unknown };
-  if (!isSafeName(job) || !LEVELS.includes(level as (typeof LEVELS)[number])) return c.json({ error: "bad request" }, 400);
+  if (!isSafeName(job)) return c.json({ error: "bad request" }, 400);
   const target = (await definedJobs()).find((d) => d.name === job);
-  if (!target || target.type !== "B") return c.json({ error: "実行できるバックアップジョブではありません" }, 404);
+  // バックアップ (B) はレベル必須。コピー (c) にレベルの概念は無いので指定せずに実行する。
+  const isCopy = target?.type === "c";
+  if (!isCopy && !LEVELS.includes(level as (typeof LEVELS)[number])) return c.json({ error: "bad request" }, 400);
+  if (!target || (target.type !== "B" && !isCopy)) return c.json({ error: "実行できるジョブではありません" }, 404);
   if ((await activeJobNames()).has(job)) return c.json({ error: "同名のジョブが実行中です" }, 409);
-  const out = await bconsole([`run job=${job} level=${level} yes`]);
+  const out = await bconsole([isCopy ? `run job=${job} yes` : `run job=${job} level=${level} yes`]);
   return c.json({ ok: /Job queued|JobId=/.test(out), output: out });
 });
 
