@@ -109,6 +109,23 @@ export function parseStorageProgress(out: string): Map<number, { files: number; 
   return res;
 }
 
+// コピーの書き込み側ジョブ (Type B) の元になったジョブの JobBytes。
+// PriorJobId はコピー完了時にしか入らない可能性があるので、実行中は制御ジョブ (Type c) のログ
+// "Copying using JobId=N" から引く。制御ジョブは書き込み側ジョブの直前の JobId で作られる。
+// コピーではない通常のバックアップなら該当せず null を返す。
+async function copySourceBytes(jobid: number): Promise<number | null> {
+  const prior = await pool.query(
+    `SELECT p.jobbytes FROM job j JOIN job p ON p.jobid = j.priorjobid WHERE j.jobid = $1 AND p.jobbytes > 0`, [jobid]);
+  if (prior.rows[0]) return Number(prior.rows[0].jobbytes);
+  const log = await pool.query(
+    `SELECT l.logtext FROM job c JOIN log l ON l.jobid = c.jobid
+      WHERE c.jobid = $1 AND c.type = 'c' AND l.logtext LIKE '%Copying using JobId=%' LIMIT 1`, [jobid - 1]);
+  const m = /Copying using JobId=(\d+)/.exec(log.rows[0]?.logtext ?? "");
+  if (!m) return null;
+  const src = await pool.query(`SELECT jobbytes FROM job WHERE jobid = $1 AND jobbytes > 0`, [Number(m[1])]);
+  return src.rows[0] ? Number(src.rows[0].jobbytes) : null;
+}
+
 // 全 Storage の実進捗。Storage に繋がらなくても他は返す (Director の値で表示を続ける)。
 async function storageProgress(): Promise<Map<number, { files: number; bytes: number }>> {
   const all = new Map<number, { files: number; bytes: number }>();
@@ -148,11 +165,7 @@ control.get("/api/progress", async (c) => {
       }
       // コピーの書き込み側ジョブは PriorJobId が元ジョブを指すので、その JobBytes を分母にする
       let expected: number | null = null;
-      if (live) {
-        const src = await pool.query(
-          `SELECT p.jobbytes FROM job j JOIN job p ON p.jobid = j.priorjobid WHERE j.jobid = $1 AND p.jobbytes > 0`, [jobid]);
-        if (src.rows[0]) expected = Number(src.rows[0].jobbytes);
-      }
+      if (live) expected = await copySourceBytes(jobid);
       expected ??= await prevCache.get(key)!;
       running.push({
         jobid, name, level: m[3], files, bytes,
