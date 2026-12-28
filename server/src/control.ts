@@ -81,26 +81,94 @@ function parseBytes(s: string): number {
 // 直近に成功した回のサイズを分母にした「推定」の割合を付ける (Bacula は総量を事前に知らない)。
 //    JobId  Type Level     Files     Bytes  Name              Status
 //      12  Back Full        123    1.2 G  JobName.2026-11-13_12.00.00_05 is running
+// Running Jobs 節の行を返す。見出し直下の "=====" の罫線 (末尾が "====\n") でも切れないよう、
+// 節の終わりは "====" だけの行で判定する。
+export function runningSection(out: string): string[] {
+  const lines = out.split(/\r?\n/);
+  const start = lines.findIndex((l) => l.startsWith("Running Jobs:"));
+  if (start < 0) return [];
+  const end = lines.findIndex((l, i) => i > start && l.trim() === "====");
+  return lines.slice(start + 1, end < 0 ? undefined : end);
+}
+// Storage Daemon の `status storage` から、書き込み・読み込み中ジョブの実進捗を読む。
+// コピージョブでは Director の Running Jobs の Files/Bytes が 0 のままで、実際の量は SD にしか出ない。
+//   Writing: Full Backup job JobName JobId=290 Volume="FEBK20"
+//       Files=16,386 Bytes=24,961,289,112 AveBytes/sec=...
+export function parseStorageProgress(out: string): Map<number, { files: number; bytes: number }> {
+  const res = new Map<number, { files: number; bytes: number }>();
+  let jobid: number | null = null;
+  for (const line of out.split(/\r?\n/)) {
+    const h = /^(?:Writing|Reading): .*\bJobId=(\d+)/.exec(line);
+    if (h) { jobid = Number(h[1]); continue; }
+    const d = /^\s+Files=([\d,]+) Bytes=([\d,]+)/.exec(line);
+    if (d && jobid !== null) {
+      res.set(jobid, { files: Number(d[1].replace(/,/g, "")), bytes: Number(d[2].replace(/,/g, "")) });
+      jobid = null;
+    }
+  }
+  return res;
+}
+
+// コピーの書き込み側ジョブ (Type B) の元になったジョブの JobBytes。
+// PriorJobId はコピー完了時にしか入らない可能性があるので、実行中は制御ジョブ (Type c) のログ
+// "Copying using JobId=N" から引く。制御ジョブは書き込み側ジョブの直前の JobId で作られる。
+// コピーではない通常のバックアップなら該当せず null を返す。
+async function copySourceBytes(jobid: number): Promise<number | null> {
+  const prior = await pool.query(
+    `SELECT p.jobbytes FROM job j JOIN job p ON p.jobid = j.priorjobid WHERE j.jobid = $1 AND p.jobbytes > 0`, [jobid]);
+  if (prior.rows[0]) return Number(prior.rows[0].jobbytes);
+  const log = await pool.query(
+    `SELECT l.logtext FROM job c JOIN log l ON l.jobid = c.jobid
+      WHERE c.jobid = $1 AND c.type = 'c' AND l.logtext LIKE '%Copying using JobId=%' LIMIT 1`, [jobid - 1]);
+  const m = /Copying using JobId=(\d+)/.exec(log.rows[0]?.logtext ?? "");
+  if (!m) return null;
+  const src = await pool.query(`SELECT jobbytes FROM job WHERE jobid = $1 AND jobbytes > 0`, [Number(m[1])]);
+  return src.rows[0] ? Number(src.rows[0].jobbytes) : null;
+}
+
+// 全 Storage の実進捗。Storage に繋がらなくても他は返す (Director の値で表示を続ける)。
+async function storageProgress(): Promise<Map<number, { files: number; bytes: number }>> {
+  const all = new Map<number, { files: number; bytes: number }>();
+  try {
+    const names = (await bconsole([".storage"])).split(/\r?\n/).map((l) => l.trim()).filter((l) => isSafeName(l) && !l.startsWith(".") && l !== "quit");
+    const outs = await Promise.all(names.map((n) => bconsole([`status storage=${n}`]).catch(() => "")));
+    for (const o of outs) for (const [k, v] of parseStorageProgress(o)) all.set(k, v);
+  } catch (e) {
+    console.error(e);
+  }
+  return all;
+}
+
 const LEVEL_CODE: Record<string, string> = { Full: "F", Incr: "I", Diff: "D", Base: "B" };
 control.get("/api/progress", async (c) => {
   try {
-    const out = await bconsole(["status director"]);
-    const section = out.split("Running Jobs:")[1]?.split("====\n")[0] ?? "";
+    const [out, sd] = await Promise.all([bconsole(["status director"]), storageProgress()]);
     const running = [];
-    for (const line of section.split("\n")) {
+    // 同名・同レベルのジョブが大量に並ぶことがあるので、直近サイズの問い合わせは組ごとに 1 回だけ
+    const prevCache = new Map<string, Promise<number | null>>();
+    for (const line of runningSection(out)) {
       const m = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+([\d,]+)\s+([\d.,]+(?:\s?[KMGTP])?)\s+(\S+)\s+(.*)$/.exec(line);
       if (!m) continue;
       const name = m[6].replace(/\.\d{4}-\d{2}-\d{2}_.*$/, "");
-      const bytes = parseBytes(m[5]);
+      const jobid = Number(m[1]);
+      const live = sd.get(jobid);
+      const bytes = live ? live.bytes : parseBytes(m[5]);
+      const files = live ? live.files : Number(m[4].replace(/,/g, ""));
       const level = LEVEL_CODE[m[3]] ?? m[3];
-      const prev = await pool.query(
-        `SELECT jobbytes FROM job WHERE name = $1 AND level = $2 AND jobstatus IN ('T','W') AND jobbytes > 0
-          ORDER BY jobid DESC LIMIT 1`,
-        [name, level],
-      );
-      const expected = prev.rows[0] ? Number(prev.rows[0].jobbytes) : null;
+      const key = `${name}\0${level}`;
+      if (!prevCache.has(key)) {
+        prevCache.set(key, pool.query(
+          `SELECT jobbytes FROM job WHERE name = $1 AND level = $2 AND jobstatus IN ('T','W') AND jobbytes > 0
+            ORDER BY jobid DESC LIMIT 1`,
+          [name, level],
+        ).then((r) => (r.rows[0] ? Number(r.rows[0].jobbytes) : null)));
+      }
+      // コピーの書き込み側ジョブは PriorJobId が元ジョブを指すので、その JobBytes を分母にする
+      let expected: number | null = null;
+      if (live) expected = await copySourceBytes(jobid);
+      expected ??= await prevCache.get(key)!;
       running.push({
-        jobid: Number(m[1]), name, level: m[3], files: Number(m[4].replace(/,/g, "")), bytes,
+        jobid, name, level: m[3], files, bytes,
         status: m[7].trim(), expectedBytes: expected,
         percent: expected ? Math.min(99, Math.round((bytes / expected) * 100)) : null,
       });
