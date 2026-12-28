@@ -4,9 +4,14 @@ import { Card, ConfirmDialog, ErrorAlert } from "./Layout";
 
 type Drive = { index: number; device: string; state: "free" | "mounted" | "open"; unmounted: boolean; volume: string | null; slot: number | null; detail: string };
 type Slot = { slot: number; volume: string; status: string; mediaType: string; pool: string | null };
-type Library = { name: string; drives: Drive[]; slots: Slot[]; jobsRunning: boolean; held: boolean };
+type Library = { name: string; drives: Drive[]; slots: Slot[]; jobsRunning: boolean; held: boolean; canMove: boolean };
+type Inventory = {
+  drives: { index: number; full: boolean; volume: string; home: number | null }[];
+  slots: { slot: number; mail: boolean; full: boolean; volume: string }[];
+};
 type Op =
-  | { op: "scan" } | { op: "umount" } | { op: "return" } | { op: "mount"; slot: number };
+  | { op: "scan" } | { op: "umount" } | { op: "return" } | { op: "mount"; slot: number }
+  | { op: "move"; from: number; to: number };
 
 const STATE_LABEL: Record<Drive["state"], string> = { free: "掴んでいない", mounted: "マウント中", open: "使用中 (デバイスを開いている)" };
 
@@ -22,6 +27,7 @@ function describe(op: Op): string {
     case "scan": return "バーコードを再スキャンします (テープ自体は読みに行きません)。";
     case "umount": return "テープをスロットへ戻し、ドライブを Bacula から切り離します。次に mount するまで、このドライブを使うジョブは待たされます。";
     case "return": return "テープを入っていたスロットへ戻します。ドライブは切り離さないので、次のジョブは通常どおり動きます。";
+    case "move": return `スロット ${op.from} のテープをスロット ${op.to} へ移動します。`;
     case "mount": return `スロット ${op.slot} のテープをドライブにロードして mount します。`;
   }
 }
@@ -34,10 +40,14 @@ export function Changer() {
 
   const act = useMutation({
     mutationFn: (p: { lib: string; op: Op }) =>
-      call(`/api/changers/${encodeURIComponent(p.lib)}/op`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p.op) }),
+      call(`/api/changers/${encodeURIComponent(p.lib)}/${p.op.op === "move" ? "move" : "op"}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p.op) }),
     onSuccess: (d: { ok: boolean; output: string }) => { setNotice({ ok: d.ok, text: `${d.ok ? "完了しました" : "失敗したか、結果を確認できませんでした"}\n${d.output}` }); qc.invalidateQueries({ queryKey: ["changers"] }); },
     onError: (e: Error) => setNotice({ ok: false, text: e.message }),
-    onSettled: () => setPending(null),
+    onSettled: (_d, _e, p) => {
+      setPending(null);
+      // 操作で中身が変わるので、読み込み済みの一覧は捨てる
+      qc.resetQueries({ queryKey: ["inventory", p.lib] });
+    },
   });
 
   return (
@@ -89,7 +99,10 @@ export function Changer() {
               </tbody>
             </table>
           </div>
-          <p className="text-xs">スロット表はカタログの内容です。テープを入れ替えたら「バーコード再スキャン」で反映します。スロット間の移動とメールスロットの開閉は、Bacula 9.6 にコマンドが無いため、本体の操作が必要です。</p>
+          <p className="text-xs">スロット表はカタログの内容です。テープを入れ替えたら「バーコード再スキャン」で反映します。</p>
+          {lib.canMove
+            ? <Move lib={lib} onMove={(from, to) => setPending({ lib: lib.name, op: { op: "move", from, to } })} />
+            : <p className="text-xs">スロット間の移動とメールスロットへの移動は、Bacularis API の設定が無いため使えません。</p>}
         </Card>
       ))}
       <ConfirmDialog open={pending !== null} title="テープライブラリを操作しますか?" confirmLabel="実行する" danger busy={act.isPending}
@@ -97,5 +110,46 @@ export function Changer() {
         {pending && <><p>対象: <b>{pending.lib}</b></p><p>{describe(pending.op)}</p><p className="text-xs">テープの搬送には数分かかることがあります。</p></>}
       </ConfirmDialog>
     </>
+  );
+}
+
+// スロット間・メールスロットへの移動。装置の実際の中身を読むのは重いので、ボタンを押したときだけ読み込む。
+function Move({ lib, onMove }: { lib: Library; onMove: (from: number, to: number) => void }) {
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const inv = useQuery({
+    queryKey: ["inventory", lib.name],
+    queryFn: () => call(`/api/changers/${encodeURIComponent(lib.name)}/inventory`) as Promise<Inventory>,
+    enabled: false, retry: false, gcTime: Infinity,
+  });
+  const slots = inv.data?.slots ?? [];
+  const label = (s: Inventory["slots"][number]) => `${s.mail ? "メールスロット" : "スロット"} ${s.slot}${s.full ? `: ${s.volume || "バーコードなし"}` : ""}`;
+  const full = slots.filter((s) => s.full);
+  // ドライブ内のテープの戻り先は、空いていても移動先にしない
+  const empty = slots.filter((s) => !s.full && !inv.data?.drives.some((d) => d.full && d.home === s.slot));
+  const ready = full.some((s) => String(s.slot) === from) && empty.some((s) => String(s.slot) === to);
+  return (
+    <div className="space-y-2">
+      <h3 className="font-bold">テープの移動</h3>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className="btn btn-sm" disabled={lib.jobsRunning || inv.isFetching} onClick={() => inv.refetch()}>
+          {inv.isFetching && <span className="loading loading-spinner loading-xs" />}装置の中身を読み込む
+        </button>
+        {inv.data && (<>
+          <select className="select select-sm w-auto" aria-label="移動元" value={from} onChange={(e) => setFrom(e.target.value)}>
+            <option value="">移動元</option>
+            {full.map((s) => <option key={s.slot} value={s.slot}>{label(s)}</option>)}
+          </select>
+          <span>→</span>
+          <select className="select select-sm w-auto" aria-label="移動先" value={to} onChange={(e) => setTo(e.target.value)}>
+            <option value="">移動先 (空き)</option>
+            {empty.map((s) => <option key={s.slot} value={s.slot}>{label(s)}</option>)}
+          </select>
+          <button className="btn btn-sm" disabled={lib.held || !ready} onClick={() => onMove(Number(from), Number(to))}>移動</button>
+        </>)}
+      </div>
+      {inv.isError && !inv.isFetching && <ErrorAlert>{inv.error.message}</ErrorAlert>}
+      <p className="text-xs">取り出すテープはメールスロットへ移動してください。扉を開ける操作は装置本体で行います。</p>
+    </div>
   );
 }

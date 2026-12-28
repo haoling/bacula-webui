@@ -57,6 +57,7 @@ Dockerfile 1 イメージ (server + ビルド済み web)
 |---|---|
 | `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` `DB_PASSWORD` | カタログ DB（読み取り専用ロール）。`DB_PORT` の既定は 5432、`DB_NAME` の既定は `bacula` |
 | `BCONSOLE_CONFIG` | bconsole の設定ファイルのパス（既定 `/etc/bacula/bconsole.conf`）。Director への接続情報とパスワードを含むので Secret としてマウントする |
+| `BACULARIS_API_URL` `BACULARIS_API_USER` `BACULARIS_API_PASSWORD` `BACULARIS_CHANGER` | テープのスロット間移動に使う Bacularis API（任意）。URL は `/api/v3` を付けない。`BACULARIS_CHANGER` は Bacularis 側の autochanger 名で、Director の Storage の `DeviceName` と一致するときだけ使う。1 つでも無ければ移動の機能を出さない |
 | `PORT` | 待ち受けポート（既定 8080） |
 
 ## 開発

@@ -1,10 +1,11 @@
 import { Hono } from "hono";
+import { bacularisConfig, inventory, transfer } from "./bacularis.js";
 import { bconsole, isSafeName } from "./bconsole.js";
 import { pool } from "./db.js";
 
 // テープライブラリ (Autochanger) の状態表示と操作。Bacula への変更は bconsole のみで行う。
 // 操作はすべて bconsole の標準コマンド (update slots / mount / umount / release)。
-// スロット間の移動は Bacula 9.6 の Director にコマンドが無いため扱わない。
+// スロット間の移動だけは Bacula 9.6 の Director にコマンドが無いため、Bacularis API を使う (設定があるときのみ)。
 export const changer = new Hono();
 
 // 実行中・待機中を表す JobStatus コード (control.ts と同じ)
@@ -13,19 +14,27 @@ const ACTIVE = ["R", "C", "F", "S", "m", "M", "s", "j", "c", "d", "t", "p", "a",
 // `show storages` から Autochanger=1 の Storage を拾う。
 //   Storage: name=bk1 address=... SDport=9203 MaxJobs=1 NumJobs=0
 //         DeviceName=XXX MediaType=LTO5 StorageId=4 Autochanger=1
-async function changerStorages(): Promise<string[]> {
+// device は SD 側の Autochanger 名で、Bacularis 側の装置と同じものかを確かめるのに使う。
+type ChangerStorage = { name: string; device: string | null };
+async function changerStorages(): Promise<ChangerStorage[]> {
   const out = await bconsole(["show storages"]);
-  const names: string[] = [];
+  const list: ChangerStorage[] = [];
   let cur: string | null = null;
   for (const l of out.split(/\r?\n/)) {
     const h = /^Storage: name=(\S+)/.exec(l);
     if (h) { cur = h[1]; continue; }
     if (cur && /\bAutochanger=1\b/.test(l)) {
-      if (isSafeName(cur) && !names.includes(cur)) names.push(cur);
+      if (isSafeName(cur) && !list.some((s) => s.name === cur)) list.push({ name: cur, device: /\bDeviceName=(\S+)/.exec(l)?.[1] ?? null });
       cur = null;
     }
   }
-  return names;
+  return list;
+}
+
+// この Storage のスロットを Bacularis API で動かせるときだけ、その設定を返す
+function moverFor(s: ChangerStorage) {
+  const cfg = bacularisConfig();
+  return cfg && cfg.changer === s.device ? cfg : null;
 }
 
 export type Drive = {
@@ -101,14 +110,15 @@ async function slotsOf(storage: string) {
 
 changer.get("/api/changers", async (c) => {
   try {
-    const names = await changerStorages();
+    const storages = await changerStorages();
     const active = await activeJobCount();
-    const list = await Promise.all(names.map(async (name) => {
+    const list = await Promise.all(storages.map(async (storage) => {
+      const { name } = storage;
       const [st, slots] = await Promise.all([bconsole([`status storage=${name}`]), slotsOf(name)]);
       const { drives, sdJobs } = parseDrives(st);
       // Bacula がドライブを掴んでいる = どれかのドライブが open/mounted、または SD / Director にジョブがある
       const held = drives.some((d) => d.state !== "free") || sdJobs || active > 0;
-      return { name, drives, slots, jobsRunning: sdJobs || active > 0, held };
+      return { name, drives, slots, jobsRunning: sdJobs || active > 0, held, canMove: moverFor(storage) !== null };
     }));
     return c.json(list);
   } catch (e) {
@@ -140,7 +150,7 @@ export function resultOf(out: string, cmd: string): string {
 changer.post("/api/changers/:name/op", async (c) => {
   const name = c.req.param("name");
   const body = (await c.req.json().catch(() => ({}))) as Partial<Op> & { slot?: unknown };
-  if (!isSafeName(name) || !(await changerStorages()).includes(name)) return c.json({ error: "not found" }, 404);
+  if (!isSafeName(name) || !(await changerStorages()).some((s) => s.name === name)) return c.json({ error: "not found" }, 404);
   if (busy.has(name)) return c.json({ error: "別のテープ操作を実行中です" }, 409);
   busy.add(name);
   try {
@@ -191,6 +201,75 @@ changer.post("/api/changers/:name/op", async (c) => {
       }
     }
     return c.json({ ok, output });
+  } finally {
+    busy.delete(name);
+  }
+});
+
+// 装置の実際の中身 (空きスロットとメールスロットを含む)。装置に触るので、画面で求められたときだけ読む
+changer.get("/api/changers/:name/inventory", async (c) => {
+  const name = c.req.param("name");
+  const storage = (await changerStorages()).find((s) => s.name === name);
+  const cfg = storage && moverFor(storage);
+  if (!cfg) return c.json({ error: "not found" }, 404);
+  if (busy.has(name)) return c.json({ error: "別のテープ操作を実行中です" }, 409);
+  busy.add(name);
+  try {
+    const { sdJobs } = parseDrives(await bconsole([`status storage=${name}`]));
+    if (sdJobs || (await activeJobCount()) > 0) return c.json({ error: "ジョブが動いているので読み込めません" }, 409);
+    return c.json(await inventory(cfg));
+  } catch (e) {
+    console.error(e);
+    return c.json({ error: "テープ装置の状態を読み込めませんでした" }, 502);
+  } finally {
+    busy.delete(name);
+  }
+});
+
+// スロット間・メールスロットへの移動。SD を通さず装置を直接動かすため、
+// ジョブが無く、ドライブが解放済みで、移動元にテープがあり、移動先が空のときだけ実行する。
+changer.post("/api/changers/:name/move", async (c) => {
+  const name = c.req.param("name");
+  const { from, to } = (await c.req.json().catch(() => ({}))) as { from?: unknown; to?: unknown };
+  if (!isSlot(from) || !isSlot(to) || from === to) return c.json({ error: "bad request" }, 400);
+  const storage = (await changerStorages()).find((s) => s.name === name);
+  const cfg = storage && moverFor(storage);
+  if (!cfg) return c.json({ error: "not found" }, 404);
+  if (busy.has(name)) return c.json({ error: "別のテープ操作を実行中です" }, 409);
+  busy.add(name);
+  try {
+    const before = await inventory(cfg);
+    const src = before.slots.find((s) => s.slot === from);
+    const dst = before.slots.find((s) => s.slot === to);
+    if (!src?.full) return c.json({ error: `スロット ${from} にテープがありません` }, 409);
+    if (!dst || dst.full) return c.json({ error: `スロット ${to} は空いていません` }, 409);
+    // ドライブ内のテープの戻り先をふさぐと、アンロードできなくなる
+    if (before.drives.some((d) => d.full && d.home === to)) return c.json({ error: `スロット ${to} は、ドライブ内のテープの戻り先です` }, 409);
+
+    // 装置の読み込みには時間がかかるので、Bacula 側の状態は動かす直前に確かめる
+    const { drives, sdJobs } = parseDrives(await bconsole([`status storage=${name}`]));
+    if (drives.length === 0) return c.json({ error: "ドライブの状態を読み取れません" }, 502);
+    if (sdJobs || (await activeJobCount()) > 0) return c.json({ error: "ジョブが動いているので操作できません" }, 409);
+    if (drives.some((d) => d.state !== "free")) return c.json({ error: "Bacula がドライブを掴んでいます。先に unmount するか、テープをスロットに戻してください" }, 409);
+
+    const moved = await transfer(cfg, from, to);
+    const after = await inventory(cfg).catch((e) => { console.error(e); return null; });
+    const ok = after?.slots.find((s) => s.slot === from)?.full === false && after.slots.find((s) => s.slot === to)?.full === true;
+    if (!ok) {
+      const why = moved.finished ? "移動できたことを確認できませんでした" : "時間内に移動の完了を確認できませんでした。装置がまだ動いている可能性があります";
+      return c.json({ ok: false, output: `${moved.output}\n(${why})`.trim() });
+    }
+    // 移動先をカタログに反映する。メールスロットのテープは、装置内に無い扱いになる
+    const cmd = `update slots storage=${name} drive=0`;
+    const sync = resultOf(await bconsole([cmd], OP_TIMEOUT_MS).catch((e) => { console.error(e); return ""; }), cmd);
+    const synced = /^(Catalog record for Volume|No VolName for Slot)/m.test(sync);
+    return c.json({
+      ok: true,
+      output: `${src.volume || "テープ"} をスロット ${from} から ${to} へ移動しました${synced ? "" : "\n(カタログへの反映を確認できませんでした。バーコード再スキャンを実行してください)"}`,
+    });
+  } catch (e) {
+    console.error(e);
+    return c.json({ error: "テープ装置を操作できませんでした。装置の状態を確認してください" }, 502);
   } finally {
     busy.delete(name);
   }
