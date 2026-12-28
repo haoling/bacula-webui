@@ -6,7 +6,7 @@ type Drive = { index: number; device: string; state: "free" | "mounted" | "open"
 type Slot = { slot: number; volume: string; status: string; mediaType: string; pool: string | null };
 type Library = { name: string; drives: Drive[]; slots: Slot[]; jobsRunning: boolean; held: boolean };
 type Op =
-  | { op: "scan" } | { op: "umount" } | { op: "mount"; slot: number } | { op: "move"; from: number; to: number };
+  | { op: "scan" } | { op: "umount" } | { op: "return" } | { op: "mount"; slot: number } | { op: "move"; from: number; to: number };
 
 const STATE_LABEL: Record<Drive["state"], string> = { free: "掴んでいない", mounted: "マウント中", open: "使用中 (デバイスを開いている)" };
 
@@ -21,6 +21,7 @@ function describe(op: Op): string {
   switch (op.op) {
     case "scan": return "バーコードを再スキャンします (テープ自体は読みに行きません)。";
     case "umount": return "ドライブのテープを unmount します。";
+    case "return": return "ドライブのテープを release し、入っていたスロットへ戻します。";
     case "mount": return `スロット ${op.slot} のテープをドライブにロードして mount します。`;
     case "move": return `スロット ${op.from} のテープをスロット ${op.to} へ移動します。`;
   }
@@ -63,6 +64,8 @@ export function Changer() {
                 {d.slot !== null && <span>(スロット {d.slot} から)</span>}
                 {lib.jobsRunning && <span className="badge badge-sm badge-info">ジョブ実行中</span>}
                 <span className="ml-auto flex gap-2">
+                  <button className="btn btn-xs btn-warning" disabled={d.slot === null || lib.jobsRunning}
+                          onClick={() => setPending({ lib: lib.name, op: { op: "return" } })}>元のスロットに戻す{d.slot !== null ? ` (${d.slot})` : ""}</button>
                   <button className="btn btn-xs btn-warning" disabled={d.state === "free" || lib.jobsRunning}
                           onClick={() => setPending({ lib: lib.name, op: { op: "umount" } })}>unmount</button>
                 </span>

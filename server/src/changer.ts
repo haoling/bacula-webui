@@ -115,6 +115,7 @@ type Op =
   | { op: "scan" }
   | { op: "move"; from: number; to: number }
   | { op: "umount" }
+  | { op: "return" }
   | { op: "mount"; slot: number };
 const isSlot = (n: unknown): n is number => Number.isInteger(n) && (n as number) > 0 && (n as number) < 10000;
 
@@ -135,6 +136,12 @@ changer.post("/api/changers/:name/op", async (c) => {
     if (jobs) return c.json({ error: "ジョブが動いているので unmount できません" }, 409);
     if (!held) return c.json({ error: "Bacula はドライブを掴んでいません" }, 409);
     cmd = `umount storage=${name} drive=0`;
+  } else if (body.op === "return") {
+    // ドライブのテープを、入っていたスロットへ戻す。ドライブにテープがロードされていて、ジョブが無いときだけ。
+    // `release` は SD にドライブを解放させ、オートチェンジャーではテープをドライブから外してスロットへ戻させる。
+    if (jobs) return c.json({ error: "ジョブが動いているので操作できません" }, 409);
+    if (!drives.some((d) => d.slot !== null)) return c.json({ error: "ドライブにロードされたテープはありません" }, 409);
+    cmd = `release storage=${name} drive=0`;
   } else {
     if (jobs) return c.json({ error: "ジョブが動いているので操作できません" }, 409);
     if (held) return c.json({ error: "Bacula がドライブを掴んでいます。先に unmount してください" }, 409);
