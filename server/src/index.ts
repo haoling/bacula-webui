@@ -1,6 +1,7 @@
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
+import { changer } from "./changer.js";
 import { control } from "./control.js";
 import { copy } from "./copy.js";
 import { jobs } from "./jobs.js";
@@ -12,6 +13,7 @@ const app = new Hono();
 
 app.route("/", jobs);
 app.route("/", control);
+app.route("/", changer);
 app.route("/", copy);
 app.route("/", volumes);
 app.route("/", pools);
