@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Card, ConfirmDialog, ErrorAlert } from "./Layout";
 import { formatBytes } from "./format";
+import { CopyPreview } from "./CopyPreview";
 
 type DefinedJob = {
   name: string; type: string; enabled: boolean; running: boolean;
@@ -30,13 +31,14 @@ const post = async (url: string, body: unknown) => {
 
 // 確認待ちの操作。null のときダイアログは閉じている。
 type Pending =
-  | { kind: "run"; job: DefinedJob; level: Level }
+  | { kind: "run"; job: DefinedJob; level: Level | null }
   | { kind: "toggle"; job: DefinedJob };
 
 export function Control() {
   const qc = useQueryClient();
   const [level, setLevel] = useState<Record<string, Level>>({});
   const [pending, setPending] = useState<Pending | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const progress = useQuery({ queryKey: ["progress"], queryFn: () => getJson<Progress[]>("/api/progress"), refetchInterval: 5000 });
@@ -46,7 +48,7 @@ export function Control() {
   const act = useMutation({
     mutationFn: (p: Pending) =>
       p.kind === "run"
-        ? post("/api/jobs/run", { job: p.job.name, level: p.level })
+        ? post("/api/jobs/run", p.level ? { job: p.job.name, level: p.level } : { job: p.job.name })
         : post(`/api/director/jobs/${encodeURIComponent(p.job.name)}/enabled`, { enabled: !p.job.enabled }),
     onSuccess: (_d, p) => {
       setNotice({ ok: true, text: p.kind === "run" ? `${p.job.name} を実行キューに入れました` : `${p.job.name} を${p.job.enabled ? "無効" : "有効"}にしました` });
@@ -86,6 +88,14 @@ export function Control() {
         ))}
       </Card>
 
+      {preview && (() => {
+        const j = defined.data?.find((d) => d.name === preview);
+        return (
+          <CopyPreview job={preview} canRun={!!j && j.enabled && !j.running} onClose={() => setPreview(null)}
+                       onRun={() => j && setPending({ kind: "run", job: j, level: null })} />
+        );
+      })()}
+
       <Card title="ジョブ定義">
         <div className="overflow-x-auto">
           <table className="table table-sm">
@@ -104,6 +114,10 @@ export function Control() {
                     </label>
                   </td>
                   <td>
+                    {/* コピージョブにレベルは無いので、プレビュー画面を開き、実行はそこから行う */}
+                    {j.type === "c" && (
+                      <button className="btn btn-xs btn-primary" onClick={() => setPreview(j.name)}>プレビュー</button>
+                    )}
                     {j.type === "B" && (
                       <div className="join">
                         <select className="select select-xs join-item w-auto" value={level[j.name] ?? "Incremental"}
@@ -147,8 +161,8 @@ export function Control() {
         onConfirm={() => pending && act.mutate(pending)}
         onCancel={() => setPending(null)}
       >
-        {pending && <p>対象: <b>{pending.job.name}</b>{pending.kind === "run" && <>（{pending.level}）</>}</p>}
-        {pending?.kind === "run" && <p>実際の Bacula Director でバックアップが始まります。</p>}
+        {pending && <p>対象: <b>{pending.job.name}</b>{pending.kind === "run" && pending.level && <>（{pending.level}）</>}</p>}
+        {pending?.kind === "run" && <p>実際の Bacula Director で{pending.job.type === "c" ? "コピー" : "バックアップ"}が始まります。</p>}
         {pending?.kind === "toggle" && pending.job.enabled && <p>無効にすると、スケジュールされた実行も手動実行も行われなくなります。</p>}
         {pending?.job.running && <p className="text-warning">このジョブは現在実行中です。実行中の分は止まりません。</p>}
       </ConfirmDialog>
