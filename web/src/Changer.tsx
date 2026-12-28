@@ -21,7 +21,7 @@ function describe(op: Op): string {
   switch (op.op) {
     case "scan": return "バーコードを再スキャンします (テープ自体は読みに行きません)。";
     case "umount": return "ドライブのテープを unmount します。";
-    case "return": return "ドライブのテープを release し、入っていたスロットへ戻します。";
+    case "return": return "ドライブを unmount し、テープを入っていたスロットへ戻します。";
     case "mount": return `スロット ${op.slot} のテープをドライブにロードして mount します。`;
     case "move": return `スロット ${op.from} のテープをスロット ${op.to} へ移動します。`;
   }
